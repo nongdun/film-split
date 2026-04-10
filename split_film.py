@@ -2,6 +2,10 @@
 """
 底片分割脚本
 基于暗比法和几何过滤的胶片扫描件分割算法
+
+Author: zhubai <nongdun@gmail.com>
+Date:   2026-04-11
+Version: 1.1.0
 """
 
 import argparse
