@@ -227,6 +227,24 @@ def _make_contact_sheet(output_dir):
     print(f"Contact sheet: {sheet_path}")
 
 
+def _negate_frames(output_dir):
+    """用 mogrify 批量反相目录内所有 TIFF"""
+    tifs = sorted(Path(output_dir).glob("*.tif"))
+    if not tifs:
+        return
+    if _IM_CMD == "magick":
+        cmd = ["magick", "mogrify"]
+    else:
+        mogrify = shutil.which("mogrify")
+        if not mogrify:
+            print("警告: 未找到 mogrify，跳过 negate")
+            return
+        cmd = ["mogrify"]
+    cmd += ["-negate"] + [str(f) for f in tifs]
+    subprocess.run(cmd, check=True, capture_output=True)
+    print(f"已反相 {len(tifs)} 张底片")
+
+
 def _trim_crop_box(arr, crop_box, max_trim_ratio=0.45, threshold=248, margin=2):
     """用 numpy 在已加载的 arr 上计算 trim，返回收紧后的 crop_box"""
     left, top, right, bottom = crop_box
@@ -640,7 +658,7 @@ def detect_frames(image_path, output_dir=None, n_frames=None, debug=False,
     saved_count = 0
 
     for i, raw_box in enumerate(frame_boxes):
-        # trim 白边（numpy 计算，IM/PIL 通用）
+        # trim 白边（numpy 计算）
         trimmed_box = _trim_crop_box(arr, raw_box)
         tw = trimmed_box[2] - trimmed_box[0]
         th = trimmed_box[3] - trimmed_box[1]
@@ -648,29 +666,27 @@ def detect_frames(image_path, output_dir=None, n_frames=None, debug=False,
 
         out_path = output_dir / f"{base_name}_frame_{i + 1:03d}.tif"
 
-        if use_im:
-            _save_frame_im(image_path, trimmed_box, out_path,
-                           rotate=need_rotate, negate=negate)
-        else:
-            crop = img.crop(trimmed_box)
-            if need_rotate:
-                crop = crop.rotate(90, expand=True)
-            crop.save(out_path, format='TIFF', compression='none')
+        # 始终用 PIL 分割保存
+        crop = img.crop(trimmed_box)
+        if need_rotate:
+            crop = crop.rotate(90, expand=True)
+        crop.save(out_path, format='TIFF', compression='none')
 
         # JPEG 副本
         if jpeg:
             jpeg_path = jpeg_dir / f"{base_name}_frame_{i + 1:03d}.jpg"
-            if use_im:
-                _convert_to_jpeg_im(out_path, jpeg_path)
-            else:
-                jpeg_img = crop
-                if jpeg_img.mode == 'RGBA':
-                    jpeg_img = jpeg_img.convert('RGB')
-                jpeg_img.save(jpeg_path, format='JPEG', quality=100)
+            jpeg_img = crop
+            if jpeg_img.mode == 'RGBA':
+                jpeg_img = jpeg_img.convert('RGB')
+            jpeg_img.save(jpeg_path, format='JPEG', quality=100)
 
         saved_count += 1
 
     print(f"已保存 {saved_count} 张底片到 {output_dir}")
+
+    # negate: 用 IM 批量反相已保存的 TIFF
+    if negate and use_im:
+        _negate_frames(output_dir)
 
     if contact_sheet:
         if use_im:
@@ -705,7 +721,7 @@ def main():
         if _IM_CMD:
             print(f"ImageMagick: {_IM_CMD} ({shutil.which(_IM_CMD)})")
         else:
-            print("ImageMagick: 未检测到，使用 PIL fallback")
+            print("ImageMagick: 未检测到 (--contact-sheet/--negate 不可用)")
 
     input_path = Path(args.input)
 
