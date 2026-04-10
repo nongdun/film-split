@@ -5,10 +5,22 @@
 """
 
 import argparse
+import shutil
+import subprocess
 import numpy as np
 from PIL import Image
 from pathlib import Path
 from itertools import combinations
+
+
+def _detect_imagemagick():
+    """探测系统 ImageMagick：优先 magick (v7)，其次 convert (v6)"""
+    for cmd in ("magick", "convert"):
+        if shutil.which(cmd):
+            return cmd
+    return None
+
+_IM_CMD = _detect_imagemagick()
 
 
 def dark_ratio_col(gray):
@@ -163,6 +175,94 @@ def trim_white_borders(img, max_trim_ratio=0.45, threshold=248, margin=2):
     new_bottom = h - crop_bottom
 
     return img.crop((new_left, new_top, new_right, new_bottom))
+
+
+def _save_frame_im(src_path, crop_box, out_path, rotate=False, negate=False):
+    """用 ImageMagick 一条命令完成 auto-orient → crop → rotate → save"""
+    left, top, right, bottom = crop_box
+    w = right - left
+    h = bottom - top
+    crop_spec = f"{w}x{h}+{left}+{top}"
+
+    cmd = [_IM_CMD]
+    if _IM_CMD == "magick":
+        cmd.append("convert")
+    cmd += [str(src_path), "-auto-orient",
+            "-crop", crop_spec, "+repage"]
+    if rotate:
+        cmd += ["-rotate", "-90"]
+    if negate:
+        cmd += ["-negate"]
+    cmd += ["-compress", "None", str(out_path)]
+    subprocess.run(cmd, check=True, capture_output=True)
+
+
+def _convert_to_jpeg_im(tif_path, jpeg_path, negate=False):
+    """用 ImageMagick 将 TIFF 转为 JPEG"""
+    cmd = [_IM_CMD]
+    if _IM_CMD == "magick":
+        cmd.append("convert")
+    cmd += [str(tif_path)]
+    if negate:
+        cmd += ["-negate"]
+    cmd += ["-quality", "100", str(jpeg_path)]
+    subprocess.run(cmd, check=True, capture_output=True)
+
+
+def _make_contact_sheet(output_dir):
+    """用 montage 生成 contact sheet 缩略图总览"""
+    tifs = sorted(Path(output_dir).glob("*.tif"))
+    if not tifs:
+        return
+    sheet_path = Path(output_dir) / "contact_sheet.jpg"
+    montage_cmd = "montage"
+    if _IM_CMD == "magick":
+        montage_cmd = "magick"
+    cmd = [montage_cmd]
+    if montage_cmd == "magick":
+        cmd.append("montage")
+    cmd += [str(f) for f in tifs]
+    cmd += ["-geometry", "400x+4+4", "-tile", "6x", str(sheet_path)]
+    subprocess.run(cmd, check=True, capture_output=True)
+    print(f"Contact sheet: {sheet_path}")
+
+
+def _trim_crop_box(arr, crop_box, max_trim_ratio=0.45, threshold=248, margin=2):
+    """用 numpy 在已加载的 arr 上计算 trim，返回收紧后的 crop_box"""
+    left, top, right, bottom = crop_box
+    region = arr[top:bottom, left:right]
+    gray = region.mean(axis=2) if region.ndim == 3 else region
+    h, w = gray.shape
+
+    t = 0
+    for r in range(h):
+        if gray[r, :].mean() < threshold:
+            break
+        t += 1
+    b = 0
+    for r in range(h - 1, -1, -1):
+        if gray[r, :].mean() < threshold:
+            break
+        b += 1
+    l = 0
+    for c in range(w):
+        if gray[:, c].mean() < threshold:
+            break
+        l += 1
+    ri = 0
+    for c in range(w - 1, -1, -1):
+        if gray[:, c].mean() < threshold:
+            break
+        ri += 1
+
+    max_h = int(h * max_trim_ratio)
+    max_w = int(w * max_trim_ratio)
+    t = min(max(t - margin, 0), max_h)
+    b = min(max(b - margin, 0), max_h)
+    l = min(max(l - margin, 0), max_w)
+    ri = min(max(ri - margin, 0), max_w)
+
+    return (left + l, top + t, right - ri, bottom - b)
 
 
 def _find_dark_regions(mean_1d, start, end, thresh, min_w):
@@ -468,37 +568,38 @@ def split_horizontal_frames(gray_strip, n_frames=None):
     return _split_frames_1d(mean_1d, n_frames=n_frames)
 
 
-def split_vertical(arr, img, strips, n_frames=None):
-    """竖排M列×N行分割"""
+def split_vertical(arr, strips, n_frames=None):
+    """竖排M列×N行分割，返回 [crop_box, ...]"""
     gray = arr.mean(axis=2)
-    frames_list = []
+    frame_specs = []
 
     for col_start, col_end in strips:
         gray_strip = gray[:, col_start:col_end + 1]
         frames = split_vertical_frames(gray_strip, n_frames=n_frames)
         for (t, b) in frames:
-            crop = img.crop((col_start, t, col_end + 1, b))
-            frames_list.append(crop)
+            crop_box = (col_start, t, col_end + 1, b)
+            frame_specs.append(crop_box)
 
-    return frames_list
+    return frame_specs
 
 
-def split_horizontal(arr, img, strips, n_frames=None):
-    """横排1行×N列分割"""
+def split_horizontal(arr, strips, n_frames=None):
+    """横排1行×N列分割，返回 [crop_box, ...]"""
     gray = arr.mean(axis=2)
-    frames_list = []
+    frame_specs = []
 
     for row_start, row_end in strips:
         gray_strip = gray[row_start:row_end + 1, :]
         frames = split_horizontal_frames(gray_strip, n_frames=n_frames)
         for (l, r) in frames:
-            crop = img.crop((l, row_start, r, row_end + 1))
-            frames_list.append(crop)
+            crop_box = (l, row_start, r, row_end + 1)
+            frame_specs.append(crop_box)
 
-    return frames_list
+    return frame_specs
 
 
-def detect_frames(image_path, output_dir=None, n_frames=None, debug=False):
+def detect_frames(image_path, output_dir=None, n_frames=None, debug=False,
+                   contact_sheet=False, negate=False, jpeg=False):
     """检测并分割图像中的底片帧"""
     img = Image.open(image_path)
     arr = np.array(img)
@@ -523,25 +624,60 @@ def detect_frames(image_path, output_dir=None, n_frames=None, debug=False):
 
     base_name = Path(image_path).stem
 
+    # 获取 crop 坐标
     if layout == "vertical":
-        frames_list = split_vertical(arr, img, strips, n_frames=n_frames)
-        # 竖向放置的底片需要旋转90度变成横向
-        if len(frames_list) > 0:
-            fw, fh = frames_list[0].size
-            if fh > fw:
-                for i in range(len(frames_list)):
-                    frames_list[i] = frames_list[i].rotate(90, expand=True)
+        frame_boxes = split_vertical(arr, strips, n_frames=n_frames)
     else:
-        frames_list = split_horizontal(arr, img, strips, n_frames=n_frames)
+        frame_boxes = split_horizontal(arr, strips, n_frames=n_frames)
 
+    # JPEG 输出目录
+    jpeg_dir = None
+    if jpeg:
+        jpeg_dir = output_dir.parent / "jpg"
+        jpeg_dir.mkdir(exist_ok=True)
+
+    use_im = _IM_CMD is not None
     saved_count = 0
-    for i, crop in enumerate(frames_list):
-        crop = trim_white_borders(crop)
-        crop_path = output_dir / f"{base_name}_frame_{i + 1:03d}.tif"
-        crop.save(crop_path, format='TIFF', compression='none')
+
+    for i, raw_box in enumerate(frame_boxes):
+        # trim 白边（numpy 计算，IM/PIL 通用）
+        trimmed_box = _trim_crop_box(arr, raw_box)
+        tw = trimmed_box[2] - trimmed_box[0]
+        th = trimmed_box[3] - trimmed_box[1]
+        need_rotate = layout == "vertical" and th > tw
+
+        out_path = output_dir / f"{base_name}_frame_{i + 1:03d}.tif"
+
+        if use_im:
+            _save_frame_im(image_path, trimmed_box, out_path,
+                           rotate=need_rotate, negate=negate)
+        else:
+            crop = img.crop(trimmed_box)
+            if need_rotate:
+                crop = crop.rotate(90, expand=True)
+            crop.save(out_path, format='TIFF', compression='none')
+
+        # JPEG 副本
+        if jpeg:
+            jpeg_path = jpeg_dir / f"{base_name}_frame_{i + 1:03d}.jpg"
+            if use_im:
+                _convert_to_jpeg_im(out_path, jpeg_path)
+            else:
+                jpeg_img = crop
+                if jpeg_img.mode == 'RGBA':
+                    jpeg_img = jpeg_img.convert('RGB')
+                jpeg_img.save(jpeg_path, format='JPEG', quality=100)
+
         saved_count += 1
 
     print(f"已保存 {saved_count} 张底片到 {output_dir}")
+
+    if contact_sheet:
+        if use_im:
+            _make_contact_sheet(output_dir)
+        else:
+            print("提示: 生成 contact sheet 需要安装 ImageMagick")
+
     return saved_count
 
 
@@ -552,8 +688,24 @@ def main():
     parser.add_argument('-n', '--num-frames', type=int, default=None,
                         help='每条底片的帧数 (默认: 自动检测)')
     parser.add_argument('--debug', action='store_true', help='输出调试信息')
+    parser.add_argument('--contact-sheet', action='store_true',
+                        help='生成 contact sheet 缩略图总览 (需要 ImageMagick)')
+    parser.add_argument('--negate', action='store_true',
+                        help='输出正像预览（负像→正像, 需要 ImageMagick）')
+    parser.add_argument('--jpeg', action='store_true',
+                        help='额外输出 JPEG 副本到 jpg/ 子目录')
 
     args = parser.parse_args()
+
+    if args.negate and _IM_CMD is None:
+        print("警告: --negate 需要安装 ImageMagick，将忽略此选项")
+        args.negate = False
+
+    if args.debug:
+        if _IM_CMD:
+            print(f"ImageMagick: {_IM_CMD} ({shutil.which(_IM_CMD)})")
+        else:
+            print("ImageMagick: 未检测到，使用 PIL fallback")
 
     input_path = Path(args.input)
 
@@ -561,7 +713,10 @@ def main():
         detect_frames(
             input_path, args.output,
             n_frames=args.num_frames,
-            debug=args.debug
+            debug=args.debug,
+            contact_sheet=args.contact_sheet,
+            negate=args.negate,
+            jpeg=args.jpeg,
         )
     elif input_path.is_dir():
         tiff_files = sorted(input_path.glob('*.tif')) + sorted(input_path.glob('*.tiff'))
@@ -571,7 +726,10 @@ def main():
                 detect_frames(
                     tiff_file, args.output,
                     n_frames=args.num_frames,
-                    debug=args.debug
+                    debug=args.debug,
+                    contact_sheet=args.contact_sheet,
+                    negate=args.negate,
+                    jpeg=args.jpeg,
                 )
             except Exception as e:
                 print(f"  错误: {e}")
