@@ -5,11 +5,9 @@
 """
 
 import argparse
-import os
 import numpy as np
 from PIL import Image
 from pathlib import Path
-from scipy.signal import find_peaks
 from itertools import combinations
 
 
@@ -50,10 +48,6 @@ def detect_layout(arr):
     content_w = col_right - col_left + 1
     content_h = row_bottom - row_top + 1
 
-    # 判断竖排(多列纵向)还是横排(1行×N列)
-    # 竖排特征：内容宽度远大于内容高度（2列并排，每列是竖长条）
-    # 横排特征：内容高度约等于图像高度（1行横扫）
-    # 用内容区域的宽高比判断，而不是全图宽高比
     content_aspect = content_h / content_w if content_w > 0 else 0
 
     # 检查列方向是否有明显的间隙（竖排特征：多列之间有白色分隔带）
@@ -65,7 +59,6 @@ def detect_layout(arr):
     gap_rows = np.where(strip_region_row == 0)[0]
 
     # 竖排判定：列方向有明显的间隙，且内容区域窄而高
-    # 横排判定：行方向无间隙，或者内容宽度明显大于高度
     if len(gap_cols) > 0 and content_aspect > 0.7:
         # 聚类连续的gap（间隔<=10px视为同一间隔）
         gap_clusters = []
@@ -89,8 +82,11 @@ def detect_layout(arr):
 
         strips = [(l, r) for l, r in strips if r - l > 100]
 
-        # 不扩展条边界，使用检测到的原始边界
         return "vertical", strips, (col_left, col_right, row_top, row_bottom)
+
+    # 单条竖排识别：无列间隙但内容高宽比 > 2.0
+    if len(gap_cols) == 0 and content_aspect > 2.0:
+        return "vertical", [(col_left, col_right)], (col_left, col_right, row_top, row_bottom)
 
     # 横排判定：行方向无间隙或间隙少，且内容区域宽而扁
     if len(gap_rows) == 0:
@@ -121,16 +117,11 @@ def detect_layout(arr):
 
 
 def trim_white_borders(img, max_trim_ratio=0.45, threshold=248, margin=2):
-    """裁剪帧四边多余的白边
-    max_trim_ratio: 单边最多裁剪的比例
-    threshold: 白色判定阈值
-    margin: 保留的最小白边像素数
-    """
+    """裁剪帧四边多余的白边"""
     arr = np.array(img)
     gray = arr.mean(axis=2) if arr.ndim == 3 else arr
     h, w = gray.shape
 
-    # 检测四边白边宽度
     top = 0
     for r in range(h):
         if gray[r, :].mean() < threshold:
@@ -155,7 +146,6 @@ def trim_white_borders(img, max_trim_ratio=0.45, threshold=248, margin=2):
             break
         right += 1
 
-    # 只裁剪超过阈值比例的白边，保留少量margin
     max_trim_h = int(h * max_trim_ratio)
     max_trim_w = int(w * max_trim_ratio)
 
@@ -175,43 +165,42 @@ def trim_white_borders(img, max_trim_ratio=0.45, threshold=248, margin=2):
     return img.crop((new_left, new_top, new_right, new_bottom))
 
 
-def _find_dark_regions(row_mean, ct, cb, thresh, min_w):
-    """在row_mean[ct..cb]中找暗区，返回(start, end)列表"""
-    dark = row_mean < thresh
+def _find_dark_regions(mean_1d, start, end, thresh, min_w):
+    """在mean_1d[start..end]中找暗区，返回(start, end)列表"""
+    dark = mean_1d < thresh
     regions = []
     in_dark = False
-    start = 0
-    for r in range(ct, cb + 1):
+    s = 0
+    for r in range(start, end + 1):
         if dark[r] and not in_dark:
-            start = r
+            s = r
             in_dark = True
         elif not dark[r] and in_dark:
-            regions.append((start, r - 1))
+            regions.append((s, r - 1))
             in_dark = False
     if in_dark:
-        regions.append((start, cb))
+        regions.append((s, end))
     return [(s, e) for s, e in regions if e - s + 1 >= min_w]
 
 
-def _search_local_min_gap(row_mean, center, radius=200, dark_thresh=50, min_w=5):
-    """在center附近搜索row_mean局部最小值区域作为间隙"""
+def _search_local_min_gap(mean_1d, center, radius=200, dark_thresh=50, min_w=5):
+    """在center附近搜索mean_1d局部最小值区域作为间隙"""
     lo = max(0, center - radius)
-    hi = min(len(row_mean) - 1, center + radius)
+    hi = min(len(mean_1d) - 1, center + radius)
     if lo >= hi:
         return None
-    region = row_mean[lo:hi + 1]
+    region = mean_1d[lo:hi + 1]
     min_idx = int(np.argmin(region))
     min_val = region[min_idx]
     if min_val > dark_thresh:
         return None
-    # 从最小值向两边扩展
     abs_min = lo + min_idx
     expand_thresh = min_val + 15
     gs = abs_min
-    while gs > lo and row_mean[gs - 1] < expand_thresh:
+    while gs > lo and mean_1d[gs - 1] < expand_thresh:
         gs -= 1
     ge = abs_min
-    while ge < hi and row_mean[ge + 1] < expand_thresh:
+    while ge < hi and mean_1d[ge + 1] < expand_thresh:
         ge += 1
     if ge - gs + 1 >= min_w:
         return (gs, ge)
@@ -224,14 +213,13 @@ def _merge_candidate(candidates, new_region, proximity=20):
     nw = ne - ns + 1
     for i, (cs, ce) in enumerate(candidates):
         if abs(ns - cs) < proximity or abs(ne - ce) < proximity or (ns <= ce and ne >= cs):
-            # 重叠：保留更宽的
             if nw > ce - cs + 1:
                 candidates[i] = new_region
             return
     candidates.append(new_region)
 
 
-def _refine_wide_gaps(gaps, row_mean):
+def _refine_wide_gaps(gaps, mean_1d):
     """修正过宽的间隙区域。
     当帧内容渐暗/渐亮（片头片尾）时，间隙检测会把渐变区域也纳入，
     导致间隙比实际宽。在过宽间隙内用滑动窗口找最暗的子区域作为真实间隙。
@@ -239,7 +227,6 @@ def _refine_wide_gaps(gaps, row_mean):
     if len(gaps) < 2:
         return gaps
     widths = [e - s + 1 for s, e in gaps]
-    # 用较窄间隙的中位数作为参考宽度（排除异常宽的间隙）
     normal_widths = sorted(w for w in widths if w <= 200)
     if not normal_widths:
         normal_widths = [min(widths)]
@@ -252,11 +239,10 @@ def _refine_wide_gaps(gaps, row_mean):
         if w <= threshold_w:
             refined.append((s, e))
             continue
-        # 间隙过宽：用滑动窗口在区域内找最暗的ref_w子区域
         best_start = s
         best_sum = float('inf')
         for ws in range(s, e - ref_w + 2):
-            window_sum = row_mean[ws:ws + ref_w].sum()
+            window_sum = mean_1d[ws:ws + ref_w].sum()
             if window_sum < best_sum:
                 best_sum = window_sum
                 best_start = ws
@@ -264,10 +250,30 @@ def _refine_wide_gaps(gaps, row_mean):
     return refined
 
 
-def _geometric_filter(candidates, ct, cb, n_gaps, fh_lo=2000, fh_hi=4500, max_std=400):
-    """从candidates中选n_gaps个间隙，使帧高最均匀"""
+def _geometric_filter(candidates, ct, cb, n_gaps, content_length=None, n_frames=None,
+                      max_std=400):
+    """从candidates中选n_gaps个间隙，使帧高最均匀
+    fh_lo/fh_hi 根据 content_length/n_frames 动态计算
+    """
     if len(candidates) < n_gaps:
         return None, float('inf')
+
+    # 动态计算帧尺寸范围
+    if content_length is not None and n_frames is not None and n_frames > 0:
+        estimated = content_length / n_frames
+        fh_lo = max(800, int(estimated * 0.6))
+        fh_hi = int(estimated * 1.4)
+    else:
+        # fallback: 用ct/cb推算
+        total = cb - ct
+        if n_gaps > 0:
+            estimated = total / (n_gaps + 1)
+            fh_lo = max(800, int(estimated * 0.6))
+            fh_hi = int(estimated * 1.4)
+        else:
+            fh_lo = 800
+            fh_hi = total
+
     # 限制组合数量：如果candidates太多只保留最宽的前20个
     if len(candidates) > 20:
         sorted_by_width = sorted(candidates, key=lambda x: x[1] - x[0], reverse=True)
@@ -275,15 +281,15 @@ def _geometric_filter(candidates, ct, cb, n_gaps, fh_lo=2000, fh_hi=4500, max_st
     best_gaps, best_std = None, float('inf')
     for combo in combinations(range(len(candidates)), n_gaps):
         gap_centers = sorted([(candidates[i][0] + candidates[i][1]) // 2 for i in combo])
-        frame_heights = []
+        frame_sizes = []
         prev = ct
         for gc in gap_centers:
-            frame_heights.append(gc - prev)
+            frame_sizes.append(gc - prev)
             prev = gc
-        frame_heights.append(cb - prev)
-        if not all(fh_lo < fh < fh_hi for fh in frame_heights):
+        frame_sizes.append(cb - prev)
+        if not all(fh_lo < fh < fh_hi for fh in frame_sizes):
             continue
-        std = np.std(frame_heights)
+        std = np.std(frame_sizes)
         if std < best_std:
             best_std = std
             best_gaps = [candidates[i] for i in combo]
@@ -292,42 +298,43 @@ def _geometric_filter(candidates, ct, cb, n_gaps, fh_lo=2000, fh_hi=4500, max_st
     return None, float('inf')
 
 
-def split_vertical_frames(gray_strip, n_frames=None, expand=20):
-    """竖排分帧：用间隙中点作为分割位置
-    n_frames=None时自动检测帧数
+def _split_frames_1d(mean_1d, n_frames=None):
+    """方向无关的一维分帧函数。
+    mean_1d: 沿分帧轴的均值（竖排传mean(axis=1)，横排传mean(axis=0)）
+    n_frames: None=自动检测，整数=指定帧数
+    返回: [(start, end), ...] 帧边界列表
     """
-    h, sw = gray_strip.shape
-    row_mean = gray_strip.mean(axis=1)
+    length = len(mean_1d)
 
-    # 动态检测内容上下边界
+    # 动态检测内容边界
     ct = 0
-    for r in range(h):
-        if row_mean[r] < 200:
+    for r in range(length):
+        if mean_1d[r] < 200:
             ct = r
             break
-    cb = h - 1
-    for r in range(h - 1, -1, -1):
-        if row_mean[r] < 200:
+    cb = length - 1
+    for r in range(length - 1, -1, -1):
+        if mean_1d[r] < 200:
             cb = r
             break
 
-    content_h = cb - ct
-    border_margin = max(50, int(content_h * 0.01))
-    # 间隙最大宽度：真正的帧间间隙不应超过500px（约5mm@2400dpi）
+    content_len = cb - ct
+    if content_len <= 0:
+        return [(0, length - 1)]
+
+    border_margin = max(50, int(content_len * 0.01))
     max_gap_w = 500
 
     # === 第1步：收集候选间隙（累积所有阈值） ===
-    wide_candidates = []  # MIN_W >= 30
-    narrow_candidates = []  # MIN_W >= 10
-    for THRESH in [10, 20, 30, 40, 50]:
-        regions_wide = _find_dark_regions(row_mean, ct + border_margin, cb - border_margin, THRESH, 30)
-        regions_narrow = _find_dark_regions(row_mean, ct + border_margin, cb - border_margin, THRESH, 10)
-        # 过滤：过宽（暗内容）或不够暗（片头片尾渐暗区）
+    wide_candidates = []   # MIN_W >= 30
+    narrow_candidates = [] # MIN_W >= 10
+    for thresh in [10, 20, 30, 40, 50]:
+        regions_wide = _find_dark_regions(mean_1d, ct + border_margin, cb - border_margin, thresh, 30)
+        regions_narrow = _find_dark_regions(mean_1d, ct + border_margin, cb - border_margin, thresh, 10)
         regions_wide = [(s, e) for s, e in regions_wide
-                        if e - s + 1 <= max_gap_w and row_mean[s:e + 1].min() < 15]
+                        if e - s + 1 <= max_gap_w and mean_1d[s:e + 1].min() < 15]
         regions_narrow = [(s, e) for s, e in regions_narrow
-                          if e - s + 1 <= max_gap_w and row_mean[s:e + 1].min() < 15]
-        # 累积候选，重叠时保留更宽的
+                          if e - s + 1 <= max_gap_w and mean_1d[s:e + 1].min() < 15]
         for r in regions_wide:
             _merge_candidate(wide_candidates, r)
         for r in regions_narrow:
@@ -346,41 +353,38 @@ def split_vertical_frames(gray_strip, n_frames=None, expand=20):
 
     if auto_mode:
         if len(all_candidates) == 0:
-            # 无帧间间隙 → 整条strip就是1帧
             return [(ct, cb)]
 
-        # 尝试不同帧数，选最优
-        best_result = None
-        best_result_std = float('inf')
+        # 收集所有有效 (帧数, gaps, std) 方案
+        valid_solutions = []
         max_possible = len(all_candidates) + 1
         for try_nf in range(max_possible, 0, -1):
             try_ngaps = try_nf - 1
             if try_ngaps == 0:
-                # 1帧：检查内容高度是否合理（单帧应 < 5000px）
-                if content_h < 5000:
-                    if best_result is None:
-                        best_result = ([], 0, 1)
+                if content_len < 5000:
+                    valid_solutions.append((1, [], 0))
                 continue
-            gaps, std = _geometric_filter(all_candidates, ct, cb, try_ngaps)
-            if gaps is not None and std < best_result_std:
-                best_result = (gaps, std, try_nf)
-                best_result_std = std
+            gaps, std = _geometric_filter(all_candidates, ct, cb, try_ngaps,
+                                          content_length=content_len, n_frames=try_nf)
+            if gaps is not None:
+                valid_solutions.append((try_nf, gaps, std))
             # 也尝试放宽限制
             if gaps is None or std > 300:
                 gaps2, std2 = _geometric_filter(all_candidates, ct, cb, try_ngaps,
-                                                fh_lo=1200, fh_hi=6500, max_std=500)
-                if gaps2 is not None and std2 < best_result_std:
-                    best_result = (gaps2, std2, try_nf)
-                    best_result_std = std2
+                                                content_length=content_len, n_frames=try_nf,
+                                                max_std=500)
+                if gaps2 is not None:
+                    valid_solutions.append((try_nf, gaps2, std2))
 
-        if best_result is None:
+        if not valid_solutions:
             return [(ct, cb)]
 
-        best_gaps, _, n_frames = best_result
+        # 优先选最多帧数；同帧数取最小std
+        valid_solutions.sort(key=lambda x: (-x[0], x[2]))
+        n_frames, best_gaps, _ = valid_solutions[0]
         if n_frames == 1:
             return [(ct, cb)]
     else:
-        # 用户指定了帧数
         n_gaps = n_frames - 1
         if n_gaps == 0:
             return [(ct, cb)]
@@ -395,48 +399,49 @@ def split_vertical_frames(gray_strip, n_frames=None, expand=20):
 
         # 如果候选不足，在预测位置搜索局部最小值补充
         if len(candidates) < n_gaps and len(candidates) > 0:
-            avg_spacing = content_h / n_frames
+            avg_spacing = content_len / n_frames
             gap_centers_known = sorted([(s + e) // 2 for s, e in candidates])
-            # 从已知间隙外推预测位置
             predicted = []
             if len(gap_centers_known) >= 2:
                 avg_gap_dist = np.mean(np.diff(gap_centers_known))
-                # 向前外推
                 pos = gap_centers_known[0] - avg_gap_dist
                 while pos > ct + border_margin:
                     predicted.append(int(pos))
                     pos -= avg_gap_dist
-                # 向后外推
                 pos = gap_centers_known[-1] + avg_gap_dist
                 while pos < cb - border_margin:
                     predicted.append(int(pos))
                     pos += avg_gap_dist
             else:
-                # 只有1个间隙，用等分位置预测
                 for i in range(1, n_frames):
                     predicted.append(ct + int(i * avg_spacing))
 
             for pred_pos in predicted:
                 if any(abs(pred_pos - (s + e) // 2) < avg_spacing * 0.3 for s, e in candidates):
                     continue
-                found = _search_local_min_gap(row_mean, pred_pos, radius=int(avg_spacing * 0.2))
+                found = _search_local_min_gap(mean_1d, pred_pos, radius=int(avg_spacing * 0.2))
                 if found:
                     candidates.append(found)
             candidates.sort(key=lambda x: x[0])
 
         if len(candidates) < n_gaps:
-            return fallback_equal_split(h, n_frames, expand)
+            # fallback: 均分
+            frame_size = length // n_frames
+            return [(i * frame_size, (i + 1) * frame_size) for i in range(n_frames)]
 
         # 几何过滤
-        best_gaps, best_std = _geometric_filter(candidates, ct, cb, n_gaps)
+        best_gaps, _ = _geometric_filter(candidates, ct, cb, n_gaps,
+                                         content_length=content_len, n_frames=n_frames)
         if best_gaps is None:
-            best_gaps, best_std = _geometric_filter(candidates, ct, cb, n_gaps,
-                                                     fh_lo=1200, fh_hi=6500, max_std=500)
+            best_gaps, _ = _geometric_filter(candidates, ct, cb, n_gaps,
+                                             content_length=content_len, n_frames=n_frames,
+                                             max_std=500)
         if best_gaps is None:
-            return fallback_equal_split(h, n_frames, expand)
+            frame_size = length // n_frames
+            return [(i * frame_size, (i + 1) * frame_size) for i in range(n_frames)]
 
-    # === 第3步：修正过宽间隙（处理全黑/全白帧导致的间隙溢出） ===
-    best_gaps = _refine_wide_gaps(best_gaps, row_mean)
+    # === 第3步：修正过宽间隙 ===
+    best_gaps = _refine_wide_gaps(best_gaps, mean_1d)
 
     # === 第4步：用间隙中点作为分割位置 ===
     gap_centers = sorted([(s + e) // 2 for s, e in best_gaps])
@@ -451,122 +456,26 @@ def split_vertical_frames(gray_strip, n_frames=None, expand=20):
     return result
 
 
-def split_horizontal_frames(gray_strip, n_frames=None, expand=20):
-    """横排分帧：找帧间暗区的中点作为分割位置
-    n_frames=None时自动检测帧数
-    """
-    h, sw = gray_strip.shape
-
-    dr_col = dark_ratio_col(gray_strip)
-    has_content = dr_col > 0.01
-    content_cols = np.where(has_content)[0]
-    if len(content_cols) == 0:
-        return []
-
-    content_left = content_cols[0]
-    content_right = content_cols[-1]
-    content_width = content_right - content_left + 1
-
-    # 自动检测帧数：找列方向的间隙
-    if n_frames is None:
-        # 在内容区域内找暗间隙（dr_col < 0.01的连续区域）
-        gap_regions = []
-        in_gap = False
-        gap_s = 0
-        margin = max(20, int(content_width * 0.01))
-        for c in range(content_left + margin, content_right - margin + 1):
-            if dr_col[c] < 0.01:
-                if not in_gap:
-                    gap_s = c
-                    in_gap = True
-            else:
-                if in_gap:
-                    if c - 1 - gap_s + 1 >= 5:
-                        gap_regions.append((gap_s, c - 1))
-                    in_gap = False
-        if in_gap and content_right - margin - gap_s + 1 >= 5:
-            gap_regions.append((gap_s, content_right - margin))
-
-        if len(gap_regions) == 0:
-            n_frames = 1
-        else:
-            n_frames = len(gap_regions) + 1
-            # 验证帧宽是否合理
-            avg_frame_w = content_width / n_frames
-            if avg_frame_w < 800:
-                # 帧太窄，可能误检了过多间隙，减少帧数
-                for try_nf in range(n_frames - 1, 0, -1):
-                    if content_width / try_nf >= 800:
-                        n_frames = try_nf
-                        break
-
-    if n_frames == 1:
-        return [(content_left, content_right)]
-
-    frame_width = content_width / n_frames
-    boundaries = [content_left]
-    for i in range(1, n_frames):
-        boundaries.append(content_left + int(i * frame_width))
-    boundaries.append(content_right)
-
-    # 在每个预估分割点附近找间隙中心
-    for i in range(1, n_frames):
-        search_start = max(0, boundaries[i] - 100)
-        search_end = min(sw - 1, boundaries[i] + 100)
-
-        # 找搜索范围内的间隙区域（dr_col < 0.01）
-        gap_start = None
-        gap_end = None
-        for c in range(search_start, search_end + 1):
-            if dr_col[c] < 0.01:
-                if gap_start is None:
-                    gap_start = c
-                gap_end = c
-            elif gap_start is not None:
-                break
-
-        if gap_start is not None and gap_end is not None and gap_end - gap_start >= 5:
-            boundaries[i] = (gap_start + gap_end) // 2
-        else:
-            search_region = dr_col[search_start:search_end + 1]
-            local_min_idx = int(np.argmin(search_region))
-            boundaries[i] = search_start + local_min_idx
-
-    result = []
-    for i in range(n_frames):
-        l = boundaries[i]
-        r = boundaries[i + 1]
-        result.append((l, r))
-
-    return result
+def split_vertical_frames(gray_strip, n_frames=None):
+    """竖排分帧：薄包装，沿行方向（axis=1 mean）分帧"""
+    mean_1d = gray_strip.mean(axis=1)
+    return _split_frames_1d(mean_1d, n_frames=n_frames)
 
 
-def fallback_equal_split(h, n_frames, expand):
-    """回退方案：均分，无重叠"""
-    frame_height = h // n_frames
-    result = []
-    for i in range(n_frames):
-        # 每帧独立扩展，不重叠
-        t = i * frame_height
-        b = (i + 1) * frame_height
-        # 但第一帧前和最后一帧后可以稍微扩展
-        if i == 0:
-            t = max(0, t - expand)
-        if i == n_frames - 1:
-            b = min(h, b + expand)
-        result.append((t, b))
-    return result
+def split_horizontal_frames(gray_strip, n_frames=None):
+    """横排分帧：薄包装，沿列方向（axis=0 mean）分帧"""
+    mean_1d = gray_strip.mean(axis=0)
+    return _split_frames_1d(mean_1d, n_frames=n_frames)
 
 
-def split_vertical(arr, img, strips, n_frames=None, expand=20):
-    """竖排2列×N行分割"""
+def split_vertical(arr, img, strips, n_frames=None):
+    """竖排M列×N行分割"""
     gray = arr.mean(axis=2)
-    h, w = gray.shape
     frames_list = []
 
     for col_start, col_end in strips:
         gray_strip = gray[:, col_start:col_end + 1]
-        frames = split_vertical_frames(gray_strip, n_frames=n_frames, expand=expand)
+        frames = split_vertical_frames(gray_strip, n_frames=n_frames)
         for (t, b) in frames:
             crop = img.crop((col_start, t, col_end + 1, b))
             frames_list.append(crop)
@@ -574,15 +483,14 @@ def split_vertical(arr, img, strips, n_frames=None, expand=20):
     return frames_list
 
 
-def split_horizontal(arr, img, strips, n_frames=None, expand=20):
+def split_horizontal(arr, img, strips, n_frames=None):
     """横排1行×N列分割"""
     gray = arr.mean(axis=2)
-    h, w = gray.shape
     frames_list = []
 
     for row_start, row_end in strips:
         gray_strip = gray[row_start:row_end + 1, :]
-        frames = split_horizontal_frames(gray_strip, n_frames=n_frames, expand=expand)
+        frames = split_horizontal_frames(gray_strip, n_frames=n_frames)
         for (l, r) in frames:
             crop = img.crop((l, row_start, r, row_end + 1))
             frames_list.append(crop)
@@ -590,7 +498,7 @@ def split_horizontal(arr, img, strips, n_frames=None, expand=20):
     return frames_list
 
 
-def detect_frames(image_path, output_dir=None, n_frames=None, expand=20, debug=False):
+def detect_frames(image_path, output_dir=None, n_frames=None, debug=False):
     """检测并分割图像中的底片帧"""
     img = Image.open(image_path)
     arr = np.array(img)
@@ -600,7 +508,7 @@ def detect_frames(image_path, output_dir=None, n_frames=None, expand=20, debug=F
     if debug:
         print(f"图像尺寸: {w}x{h}")
 
-    layout, strips, cb = detect_layout(arr)
+    layout, strips, _ = detect_layout(arr)
 
     if debug:
         print(f"布局: {layout}, 分条数: {len(strips)}")
@@ -616,21 +524,18 @@ def detect_frames(image_path, output_dir=None, n_frames=None, expand=20, debug=F
     base_name = Path(image_path).stem
 
     if layout == "vertical":
-        frames_list = split_vertical(arr, img, strips, n_frames=n_frames, expand=expand)
+        frames_list = split_vertical(arr, img, strips, n_frames=n_frames)
         # 竖向放置的底片需要旋转90度变成横向
-        # split_vertical返回的帧是竖向的(高>宽)，需要旋转90度
         if len(frames_list) > 0:
-            w, h = frames_list[0].size
-            if h > w:
-                # 竖向帧，旋转90度变成横向
+            fw, fh = frames_list[0].size
+            if fh > fw:
                 for i in range(len(frames_list)):
                     frames_list[i] = frames_list[i].rotate(90, expand=True)
     else:
-        frames_list = split_horizontal(arr, img, strips, n_frames=n_frames, expand=expand)
+        frames_list = split_horizontal(arr, img, strips, n_frames=n_frames)
 
     saved_count = 0
     for i, crop in enumerate(frames_list):
-        # 裁剪多余白边
         crop = trim_white_borders(crop)
         crop_path = output_dir / f"{base_name}_frame_{i + 1:03d}.tif"
         crop.save(crop_path, format='TIFF', compression='none')
@@ -646,8 +551,6 @@ def main():
     parser.add_argument('-o', '--output', help='输出目录')
     parser.add_argument('-n', '--num-frames', type=int, default=None,
                         help='每条底片的帧数 (默认: 自动检测)')
-    parser.add_argument('-e', '--expand', type=int, default=20,
-                        help='每帧往外扩的像素数 (默认: 20)')
     parser.add_argument('--debug', action='store_true', help='输出调试信息')
 
     args = parser.parse_args()
@@ -658,7 +561,6 @@ def main():
         detect_frames(
             input_path, args.output,
             n_frames=args.num_frames,
-            expand=args.expand,
             debug=args.debug
         )
     elif input_path.is_dir():
@@ -669,7 +571,6 @@ def main():
                 detect_frames(
                     tiff_file, args.output,
                     n_frames=args.num_frames,
-                    expand=args.expand,
                     debug=args.debug
                 )
             except Exception as e:
